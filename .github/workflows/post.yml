@@ -1,0 +1,29 @@
+name: PagePoster Instagram scheduler
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: pageposter
+  cancel-in-progress: false
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Post due Instagram posts
+        env:
+          PAGEPOSTER_KEY: ${{ secrets.PAGEPOSTER_KEY }}
+        run: python3 worker.py
+      - name: Save status
+        run: |
+          if [ -n "$(git status --porcelain status.enc)" ]; then
+            git config user.name "pageposter-bot"
+            git config user.email "pageposter-bot@users.noreply.github.com"
+            git add status.enc
+            git commit -m "update status"
+            for i in 1 2 3; do git pull --rebase && git push && break; sleep 5; done
+          fi
