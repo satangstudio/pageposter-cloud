@@ -9,6 +9,7 @@ PagePoster cloud worker: รันบน GitHub Actions ทุก ~5 นาท�
 log ของ GitHub Actions ในรีโพสาธารณะ ใครก็เห็นได้ จึงห้าม print ข้อมูลจริงออกมา
 """
 import base64
+import glob
 import hashlib
 import hmac
 import json
@@ -21,7 +22,7 @@ import urllib.request
 
 GRAPH = "https://graph.facebook.com/v26.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
-QUEUE = os.path.join(HERE, "queue.enc")
+QUEUE_GLOB = os.path.join(HERE, "queue*.enc")  # หนึ่งไฟล์ต่อหนึ่งเครื่อง Mac
 STATUS = os.path.join(HERE, "status.enc")
 
 
@@ -125,19 +126,70 @@ def publish(page, post):
     return rid
 
 
+def _photo_url(pid, tok):
+    imgs = graph("GET", "/%s" % pid, tok, {"fields": "images"}).get("images", [])
+    if not imgs:
+        raise GraphError("ไม่พบรูปที่อัปโหลดไว้ (อาจถูกลบ)")
+    return max(imgs, key=lambda x: int(x.get("width", 0)))["source"]
+
+
+def publish_ig_story(page, post):
+    tok, ig = page["token"], page["ig_id"]
+    rid = ""
+    done = post.setdefault("_done", [])
+    for pid in post["photo_ids"]:
+        if pid in done:
+            continue
+        cid = graph("POST", "/%s/media" % ig, tok, {"image_url": _photo_url(pid, tok), "media_type": "STORIES"})["id"]
+        wait_container(cid, tok)
+        rid = graph("POST", "/%s/media_publish" % ig, tok, {"creation_id": cid})["id"]
+        done.append(pid)
+    for pid in post["photo_ids"]:
+        try:
+            graph("DELETE", "/%s" % pid, tok)
+        except GraphError:
+            pass
+    return rid
+
+
+def publish_fb_story(page, page_id, post):
+    tok = page["token"]
+    rid = ""
+    for pid in post["photo_ids"]:
+        r = graph("POST", "/%s/photo_stories" % page_id, tok, {"photo_id": pid})
+        rid = r.get("post_id") or r.get("id") or pid
+    return rid
+
+
+def run_item(pages, post):
+    page = pages[post["page_id"]]
+    kind = post.get("kind", "ig")
+    if kind == "igs":
+        return publish_ig_story(page, post)
+    if kind == "fbs":
+        return publish_fb_story(page, post["page_id"], post)
+    return publish(page, post)
+
+
 def main():
     key = os.environ.get("PAGEPOSTER_KEY", "")
     if not key:
         print("ยังไม่ได้ตั้ง Secret PAGEPOSTER_KEY")
         return 1
-    if not os.path.exists(QUEUE):
+    q = {"pages": {}, "posts": []}
+    files = sorted(glob.glob(QUEUE_GLOB))
+    for path in files:
+        try:
+            part = unseal(key, open(path).read())
+        except ValueError:
+            print("ถอดรหัสคิวไม่ได้: กุญแจใน Secret ไม่ตรงกับในโปรแกรม")
+            return 1
+        q["pages"].update(part.get("pages", {}))
+        seen = {p["id"] for p in q["posts"]}
+        q["posts"] += [p for p in part.get("posts", []) if p["id"] not in seen]
+    if not files:
         print("ยังไม่มีคิว")
         return 0
-    try:
-        q = unseal(key, open(QUEUE).read())
-    except ValueError:
-        print("ถอดรหัสคิวไม่ได้: กุญแจใน Secret ไม่ตรงกับในโปรแกรม")
-        return 1
     status = unseal(key, open(STATUS).read()) if os.path.exists(STATUS) else {}
     now = time.time()
     due = [p for p in q.get("posts", []) if p["time"] <= now and status.get(p["id"], {}).get("state") != "done"
@@ -148,7 +200,7 @@ def main():
         st = status.setdefault(post["id"], {"tries": 0})
         st["tries"] = st.get("tries", 0) + 1
         try:
-            st.update(state="done", result=publish(q["pages"][post["page_id"]], post), msg="")
+            st.update(state="done", result=run_item(q["pages"], post), msg="")
             print("โพสต์ที่ %d: สำเร็จ" % n)
         except Exception as e:
             st.update(state="error", msg=str(e))
