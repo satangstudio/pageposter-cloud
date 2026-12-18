@@ -98,8 +98,31 @@ def wait_container(cid, tok):
     raise GraphError("Instagram ประมวลผลรูปนานเกินไป")
 
 
+def already_posted(page, post):
+    """กันโพสต์ซ้ำ: ถ้า IG มีโพสต์ข้อความเดียวกันขึ้นไปแล้วตั้งแต่เวลาที่ตั้งไว้ ไม่ต้องโพสต์อีก"""
+    import datetime
+    key = " ".join((post.get("caption") or "").split())[:300]
+    if not key:
+        return None
+    try:
+        r = graph("GET", "/%s/media" % page["ig_id"], page["token"], {"fields": "id,caption,timestamp", "limit": "15"})
+    except GraphError:
+        return None
+    for m in r.get("data", []):
+        try:
+            ts = datetime.datetime.strptime(m.get("timestamp", ""), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+        except ValueError:
+            continue
+        if ts >= post.get("time", 0) - 120 and " ".join((m.get("caption") or "").split())[:300] == key:
+            return m["id"]
+    return None
+
+
 def publish(page, post):
     tok, ig = page["token"], page["ig_id"]
+    dup = already_posted(page, post)
+    if dup:
+        return dup
     urls = []
     for pid in post["photo_ids"]:
         imgs = graph("GET", "/%s" % pid, tok, {"fields": "images"}).get("images", [])
