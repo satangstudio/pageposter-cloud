@@ -98,7 +98,7 @@ def wait_container(cid, tok):
     raise GraphError("Instagram ประมวลผลรูปนานเกินไป")
 
 
-def already_posted(page, post):
+def already_posted(page, post, exclude=()):
     """กันโพสต์ซ้ำ: ถ้า IG มีโพสต์ข้อความเดียวกันขึ้นไปแล้วตั้งแต่เวลาที่ตั้งไว้ ไม่ต้องโพสต์อีก"""
     import datetime
     key = " ".join((post.get("caption") or "").split())[:300]
@@ -113,14 +113,19 @@ def already_posted(page, post):
             ts = datetime.datetime.strptime(m.get("timestamp", ""), "%Y-%m-%dT%H:%M:%S%z").timestamp()
         except ValueError:
             continue
+        if m["id"] in exclude:  # เป็นผลของโพสต์อื่น (ข้อความซ้ำแต่คนละโพสต์)
+            continue
         if ts >= post.get("time", 0) - 120 and " ".join((m.get("caption") or "").split())[:300] == key:
             return m["id"]
     return None
 
 
+CLAIMED = set()  # รหัสโพสต์ IG ที่โพสต์อื่นใช้ไปแล้ว (ตั้งค่าใน main)
+
+
 def publish(page, post):
     tok, ig = page["token"], page["ig_id"]
-    dup = already_posted(page, post)
+    dup = already_posted(page, post, CLAIMED)
     if dup:
         return dup
     urls = []
@@ -208,6 +213,7 @@ def main():
             print("ถอดรหัสคิวไม่ได้: กุญแจใน Secret ไม่ตรงกับในโปรแกรม")
             return 1
         q["pages"].update(part.get("pages", {}))
+        q.setdefault("claimed", []).extend(part.get("claimed", []))
         seen = {p["id"] for p in q["posts"]}
         q["posts"] += [p for p in part.get("posts", []) if p["id"] not in seen]
     if not files:
@@ -217,6 +223,9 @@ def main():
     now = time.time()
     due = [p for p in q.get("posts", []) if p["time"] <= now and status.get(p["id"], {}).get("state") != "done"
            and status.get(p["id"], {}).get("tries", 0) < 3]
+    CLAIMED.update(v.get("result") for v in status.values() if v.get("state") == "done" and v.get("result"))
+    for m in q.get("claimed", []):
+        CLAIMED.add(m)
     print("ถึงเวลา %d โพสต์ (จากทั้งหมด %d)" % (len(due), len(q.get("posts", []))))
     changed = False
     for n, post in enumerate(due, 1):
@@ -224,6 +233,7 @@ def main():
         st["tries"] = st.get("tries", 0) + 1
         try:
             st.update(state="done", result=run_item(q["pages"], post), msg="")
+            CLAIMED.add(st["result"])
             print("โพสต์ที่ %d: สำเร็จ" % n)
         except Exception as e:
             st.update(state="error", msg=str(e))
